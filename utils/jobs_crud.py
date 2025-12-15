@@ -1,4 +1,4 @@
-from typing import Optional,Dict,Any
+from typing import Optional,Dict,Any,List
 from motor.motor_asyncio import AsyncIOMotorClient
 from models import ResourceRequest
 import csv
@@ -14,8 +14,8 @@ CSV_PATH = os.path.join(os.path.dirname(__file__), "../upload_files/unprocessed/
 client = AsyncIOMotorClient(os.getenv("MONGODB_CLIENT"))
 db = client.talent_management
 
-# List of job grade bands for comparison
-BANDS = ['A1','A2','A3','B1','B2','B3','C1','C2','C3','D1','D2','D3']
+# # List of job grade bands for comparison
+# BANDS = ['A1','A2','A3','B1','B2','B3','C1','C2','C3','D1','D2','D3']
 
 #Map resource_request doc to job-like response
 async def map_job(doc):
@@ -41,109 +41,165 @@ async def map_job(doc):
 #     - Employee (non-TP): all jobs
 #     - WFM: jobs where wfm_id != jobs wfm_id
 #     - HM: jobs where hm_id != jobs hm_id
- 
+ # Helper function to get adjacent bands using mathematical approach
+def get_adjacent_bands(current_band: str) -> List[str]:
+    """
+    Calculate previous and next bands using ASCII math
+    Examples:
+        B2 -> ['B1', 'B2', 'B3']
+        B3 -> ['B2', 'B3', 'C1']
+        A1 -> ['A1', 'A2']
+        D3 -> ['D2', 'D3']
+    """
+    if not current_band or len(current_band) != 2:
+        return [current_band]
+    
+    letter = current_band[0]
+    number = int(current_band[1])
+    
+    bands = [current_band]  # Include current band
+    
+    # Calculate previous band
+    if number > 1:
+        # Same letter, decrement number
+        prev_band = f"{letter}{number - 1}"
+        bands.insert(0, prev_band)
+    elif number == 1 and letter > 'A':
+        # Move to previous letter, number 3
+        prev_letter = chr(ord(letter) - 1)
+        prev_band = f"{prev_letter}3"
+        bands.insert(0, prev_band)
+    
+    # Calculate next band
+    if number < 3:
+        # Same letter, increment number
+        next_band = f"{letter}{number + 1}"
+        bands.append(next_band)
+    elif number == 3 and letter < 'D':
+        # Move to next letter, number 1
+        next_letter = chr(ord(letter) + 1)
+        next_band = f"{next_letter}1"
+        bands.append(next_band)
+    
+    return bands
+
+
 async def get_jobs(location: Optional[str], current_user):
+    """
+    Role-based job access:
+        - Admin/TP Manager: all jobs
+        - Employee (TP): jobs in band ±1, matching skills, with flag=True
+        - Employee (Non TP): all jobs with flag=True
+        - WFM: jobs where wfm_id != current_user's employee_id, with flag=True
+        - HM: jobs where hm_id != current_user's employee_id, with flag=True
+    """
     try:
-    
-        role = current_user["role"] # Get the role of the current user (Admin, Employee, WFM, HM)
-    
-        # Admin has access to all jobs
-        if role == "Admin" or role=="TP Manager":
-            
-            # Fetch the jobs as a list 
-            query={}
+        role = current_user["role"]
+        
+        # Admin/TP Manager has access to all jobs
+        if role in ["Admin", "TP Manager"]:
+            query = {}
             if location:
                 query["city"] = location
+            
             cursor = db.resource_request.find(query)
             docs = await cursor.to_list(length=100)
+            
             for d in docs:
                 d["_id"] = str(d["_id"])
+            
             logger.info(f"Fetched jobs for Role: {role}")
             return [await map_job(d) for d in docs]
-
-        # Employee role-based access
-        elif role in ["TP", "Non TP"]:
         
+        # Employee role-based access (TP and Non TP)
+        elif role in ["TP", "Non TP"]:
             emp = await db.employees.find_one({"employee_id": int(current_user['employee_id'])})
-            #Role - TP
+            
+            # TP Employee - Band-based and skill-based filtering
             if emp and role == "TP":
                 curr_band = emp["band"]
                 curr_skills = emp.get("detailed_skills", [])
-
-                # Find the index of the current band
-                indx = BANDS.index(curr_band)
-                above_band = BANDS[indx+1] if indx < len(BANDS)-1 else BANDS[indx]
-                below_band = BANDS[indx-1] if indx > 0 else BANDS[indx]
-    
+                
+                # Get adjacent bands using mathematical approach
+                adjacent_bands = get_adjacent_bands(curr_band)
+                
                 query = {
-                    "job_grade": {"$in": [curr_band, above_band, below_band]},  # Filter jobs based on bands ±1
-                    "mandatory_skills": {"$in": curr_skills},  # Filter jobs based on required skills
-                    "flag":True,
+                    "job_grade": {"$in": adjacent_bands},
+                    "mandatory_skills": {"$in": curr_skills},
+                    "flag": True,
                 }
-                # Optional filter by location (city)
+                
                 if location:
                     query["city"] = location
-    
-                # Execute the query to find jobs
+                
                 cursor = db.resource_request.find(query)
                 docs = await cursor.to_list(length=100)
+                
                 for d in docs:
                     d["_id"] = str(d["_id"])
-                logger.info(f"Fetched jobs for TP Employee: {current_user['employee_id']}")
+                
+                logger.info(f"Fetched jobs for TP Employee: {current_user['employee_id']}, Band: {curr_band}, Adjacent Bands: {adjacent_bands}")
                 return [await map_job(d) for d in docs]
             
+            # Non TP Employee - All flagged jobs
             else:
-                #Role - Non TP
-                query = {}
+                query = {"flag": True}
                 if location:
                     query["city"] = location
-                query["flag"]=True
+                
                 cursor = db.resource_request.find(query)
                 docs = await cursor.to_list(length=100)
+                
                 for d in docs:
                     d["_id"] = str(d["_id"])
-                logger.info(f"Fetched jobs for Non TP Employee : {current_user['employee_id']}")
+                
+                logger.info(f"Fetched jobs for Non TP Employee: {current_user['employee_id']}")
                 return [await map_job(d) for d in docs]
-
-        # WFM role can access jobs based on WFM ID
+        
+        # WFM role - Jobs where wfm_id != current user's employee_id
         elif role == "WFM":
-            query = {"wfm_id": {"$ne":current_user['employee_id']}}
-            query["flag"] = True
+            query = {
+                "wfm_id": {"$ne": current_user['employee_id']},
+                "flag": True
+            }
             if location:
                 query["city"] = location
-                
-            cursor = db.resource_request.find(query)
             
+            cursor = db.resource_request.find(query)
             docs = await cursor.to_list(length=100)
             
             for d in docs:
                 d["_id"] = str(d["_id"])
-                
-            logger.info(f"Fetched jobs for WFM Employee:{current_user['employee_id']}")
             
-            return [await map_job(d) for d in docs]
-
-        # HM role can access jobs based on HM ID
-        elif role == "HM":
-            query = {"hm_id": {"$ne":current_user["employee_id"]}}
-            query["flag"] = True
-            if location:
-                query["city"] = location
-                
-            cursor = db.resource_request.find(query)
-            
-            docs = await cursor.to_list(length=100)
-            
-            for d in docs:
-                d["_id"] = str(d["_id"])
-                
-            logger.info(f"Fetched jobs for HM Employee :{current_user['employee_id']}")
-            
+            logger.info(f"Fetched jobs for WFM Employee: {current_user['employee_id']}")
             return [await map_job(d) for d in docs]
         
+        # HM role - Jobs where hm_id != current user's employee_id
+        elif role == "HM":
+            query = {
+                "hm_id": {"$ne": current_user["employee_id"]},
+                "flag": True
+            }
+            if location:
+                query["city"] = location
+            
+            cursor = db.resource_request.find(query)
+            docs = await cursor.to_list(length=100)
+            
+            for d in docs:
+                d["_id"] = str(d["_id"])
+            
+            logger.info(f"Fetched jobs for HM Employee: {current_user['employee_id']}")
+            return [await map_job(d) for d in docs]
+        
+        # Unknown role
+        else:
+            logger.warning(f"Unknown role: {role} for employee_id: {current_user.get('employee_id')}")
+            return {"details": f"Error: Unknown role '{role}'"}
+    
     except Exception as e:
         logger.error(f"Error in get_jobs for employee_id={current_user.get('employee_id')}, role={current_user.get('role')}: {str(e)}")
-        return {"details":f"Error:{e}"}
+        return {"details": f"Error: {e}"}
 
 # Access to the jobs for managers 
 #     - WFM: jobs where wfm_id == current_user.id
