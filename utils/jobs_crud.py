@@ -19,21 +19,20 @@ BANDS = ['A1','A2','A3','B1','B2','B3','C1','C2','C3','D1','D2','D3']
 
 #Map resource_request doc to job-like response
 async def map_job(doc):
-        
-        return {
-            "rr_id": doc.get("resource_request_id"),
-            "title": doc.get("project_name"),
-            "city": doc.get("city"),
-            "state": doc.get("state"),
-            "country": doc.get("country"),
-            "required_skills": (doc.get("mandatory_skills") or []) + (doc.get("optional_skills") or []),
-            "description": doc.get("job_description") or doc.get("ust_role_description"),
-            "rr_start_date": doc.get("rr_start_date"),
-            "rr_end_date": doc.get("rr_end_date"),
-            "job_grade": doc.get("job_grade"),
-            "account_name": doc.get("account_name"),
-            "project_id": doc.get("project_id")
-        }
+    return {
+        "rr_id": doc.get("resource_request_id"),
+        "title": doc.get("project_name"),
+        "city": doc.get("city"),
+        "state": doc.get("state"),
+        "country": doc.get("country"),
+        "required_skills": (doc.get("mandatory_skills") or []) + (doc.get("optional_skills") or []),
+        "description": doc.get("job_description") or doc.get("ust_role_description"),
+        "rr_start_date": doc.get("rr_start_date"),
+        "rr_end_date": doc.get("rr_end_date"),
+        "job_grade": doc.get("job_grade"),
+        "account_name": doc.get("account_name"),
+        "project_id": doc.get("project_id")
+    }
 
 
 # Role-based job access:
@@ -282,23 +281,25 @@ def clean_skill(skill: str) -> str:
 # Function to get skills availability for HM
 # Fetches all resource requests for the HM, extracts all required skills,
 # and returns count of employees skilled in each skill
-
 async def get_skills_availability(current_user,resource_request_id: Optional[str] = None,skill: Optional[str] = None):
     try:
+        
         hm_id = current_user["employee_id"]
         query = {"hm_id": hm_id}
         if resource_request_id:
             query["resource_request_id"] = resource_request_id
 
-        # Fetch resource requests with projection
+        # Fetch resource requests for the HM
         resource_requests = await db.resource_request.find(
             query,
             {"resource_request_id": 1, "project_name": 1, "ust_role": 1,
             "mandatory_skills": 1, "optional_skills": 1}
         ).to_list(None)
 
+        # Step 2: Extract all unique skills from resource requests
         all_skills = set()
         rr_skills_mapping = []
+
         for rr in resource_requests:
             mandatory_skills = rr.get("mandatory_skills", [])
             optional_skills = rr.get("optional_skills", [])
@@ -309,7 +310,7 @@ async def get_skills_availability(current_user,resource_request_id: Optional[str
             combined_skills = list(set(mandatory_skills + optional_skills))
             
             all_skills.update(combined_skills)
-            
+
             rr_skills_mapping.append({
                 "resource_request_id": rr.get("resource_request_id", ""),
                 "project_name": rr.get("project_name", ""),
@@ -320,7 +321,7 @@ async def get_skills_availability(current_user,resource_request_id: Optional[str
                 "total_skills_required": len(combined_skills)
             })
 
-        # Fetch employees in one query
+        # Fetch employees with any of the required skills
         employees = await db.employees.find(
             {"detailed_skills": {"$in": list(all_skills)}},
             {"employee_id": 1, "employee_name": 1, "designation": 1,
@@ -339,7 +340,7 @@ async def get_skills_availability(current_user,resource_request_id: Optional[str
                         "primary_technology": emp.get("primary_technology"),
                         "city": emp.get("city")
                     })
-
+        # Step 3: Prepare skills summary
         skills_summary = [
             {"skill": s, "employee_count": len(skill_to_employees[s]), "employees": skill_to_employees[s]}
             for s in sorted(all_skills)
@@ -374,7 +375,7 @@ async def get_skills_availability(current_user,resource_request_id: Optional[str
                 "skills_summary": skills_summary
             }
         else:
-            # No filters applied → full summary
+            # No filters applied,full summary
             logger.info("Returning full summary (no filters applied)")
             return {
                 "hm_id": hm_id,
@@ -400,9 +401,11 @@ async def get_skills_availability(current_user,resource_request_id: Optional[str
         )
         raise Exception(f"Error retrieving skills availability: {str(e)}")
 
+
+# Function to patch a single field on a ResourceRequest (HM only)
 async def patch_resource_request_single(request_id: str, key: str,value: Any,current_user: Dict) -> bool:
  
-    # Step 0: Permission check
+    # Step 1: Permission check
     if current_user.get("role") != "HM":
         logger.warning(f"Unauthorized patch attempt by role={current_user['role']}, hm_id={current_user['employee_id']}")
         raise PermissionError("You do not have permission to patch resource requests.")
@@ -416,12 +419,14 @@ async def patch_resource_request_single(request_id: str, key: str,value: Any,cur
     async with await db.client.start_session() as session:
         async with session.start_transaction():
             try:
+                #Update the specific field in the ResourceRequest document
                 result = await db.resource_request.update_one(
                     {"resource_request_id": request_id, "hm_id": current_user["employee_id"]},
                     {"$set": {key: update_value}},
                     session=session
                 )
- 
+
+                # Check if any document was matched and updated
                 if result.matched_count == 0:
                     logger.error(
                             f"No matching ResourceRequest found for patch. request_id={request_id}, hm_id={current_user['employee_id']}"
@@ -435,20 +440,24 @@ async def patch_resource_request_single(request_id: str, key: str,value: Any,cur
                         f"Error while patching ResourceRequest ID={request_id}, hm_id={current_user['employee_id']}, key={key}: {str(e)}"
                     )
                 raise Exception(f"Error occurred while patching ResourceRequest: {e}")       
-        
+
+
+# Function to delete (soft delete) a ResourceRequest (HM only)      
 async def delete_resource_request(
     request_id: str,
     current_user: Dict
 ) -> bool:
 
-    # Step 0: Permission check
+    # Step 1: Permission check
     if current_user.get("role") != "HM":
         logger.warning(f"Unauthorized delete attempt by role={current_user['role']}, hm_id={current_user['employee_id']}")
         raise PermissionError("You do not have permission to delete resource requests.")
  
+    # Step 2: Soft delete (mark as inactive)
     async with await db.client.start_session() as session:
         async with session.start_transaction():
             try:
+                # Soft delete by setting 'flag' to False
                 result = await db.resource_request.update_one(
                     {"resource_request_id": request_id, "hm_id": current_user["employee_id"]},
                     {"$set": {"flag": False}},   # mark as inactive
